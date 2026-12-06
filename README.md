@@ -6,9 +6,9 @@ Computational analysis and similarity modeling for ancient Tamil **Pann** (the m
 
 ---
 
-## 1. Research Motivation & Background
+## 1. Research Motivation
 
-Earlier baseline experiments in our co-authored work (*Computational Analysis and Classification of The Pann Isai System of Indian Art Music*, Balamurugan Varadarajan, Dhayanithi Arumugam, Meenakshi V — Centre for Computational Epigraphy and Music Technology; 735 Othuvar segments / 12.5 hours across 3 Panns) showed that standard MFCC + CNN/RNN/LSTM pipelines struggle on Pann Isai due to microtonal inflection, tonic transposition across singers, and phrase-level *prayoga* differences between structurally close Panns and ragas.
+Generic spectral classifiers (e.g., MFCC-based pipelines) struggle on Pann Isai and Carnatic music due to microtonal inflection, singer-dependent tonic transposition, and phrase-level *prayoga* differences between structurally close Panns and ragas.
 
 `Pann-Raga` moves away from black-box spectral classification toward an **explicit, interpretable three-layer representation** aligned with Indian music theory.
 
