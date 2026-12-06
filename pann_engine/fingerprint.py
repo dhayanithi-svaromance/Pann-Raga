@@ -10,7 +10,7 @@ import numpy as np
 from collections import Counter
 
 from . import config as C
-from .scale import extract_scale_features
+from .scale import extract_scale_features, compute_active_swaras
 from .grammar import extract_grammar_features
 from .ornament import extract_ornament_features
 
@@ -75,8 +75,15 @@ def aggregate_fingerprints(song_fps):
         fp[k] = np.mean([f[k] for f in song_fps], axis=0)
     for k in _SCALAR_KEYS:
         fp[k] = float(np.mean([f[k] for f in song_fps]))
-    for k in _SET_KEYS:
-        fp[k] = set().union(*[f[k] for f in song_fps])
+
+    # Majority / averaged-profile active sets instead of noisy set union
+    fp["active_swaras"] = compute_active_swaras(fp["swara_profile"])
+    gam_thr = (
+        np.percentile(fp["per_swara_gamaka"][fp["per_swara_gamaka"] > 0], 60)
+        if np.any(fp["per_swara_gamaka"] > 0)
+        else 1.0
+    )
+    fp["gamaka_active"] = set(np.where(fp["per_swara_gamaka"] > gam_thr)[0].tolist())
 
     merged = {n: Counter() for n in C.NGRAM_SIZES}
     for f in song_fps:

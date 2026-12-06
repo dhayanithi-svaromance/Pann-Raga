@@ -1,12 +1,12 @@
 """
 Block 3 — Pitch extraction, tonic detection, tonic-relative normalization.
 
-extract_pitch() picks the configured backend (CREPE on GPU by default,
-parselmouth as a lighter fallback). detect_tonic() folds voiced pitch into one
-octave and takes the dominant salience peak as Sa. normalize_to_tonic() then
-expresses every voiced frame in cents relative to that tonic, which makes the
-downstream features pitch-invariant (two renditions of the same Pann sung at
-different absolute pitches line up).
+v3.0 improvements:
+  - Unvoiced frames are stored as NaN in cents_norm (fixing the v2.0 collision
+    where exact Sa = 0.0 cents was treated as unvoiced).
+  - detect_tonic() uses circular Gaussian smoothing, pitch-stability weighting
+    (steady held notes carry more weight than rapid gamakas), and Pa (+702c) /
+    Ma1 (+498c) consonant support scoring to avoid 5th/4th tonic octave shifts.
 """
 import os
 import sys
@@ -15,6 +15,7 @@ import tempfile
 
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
+from scipy.signal import find_peaks
 
 from . import config as C
 
@@ -23,12 +24,7 @@ _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)),
 
 
 def _gpu_env():
-    """Env with the pip CUDA-12 lib dirs on LD_LIBRARY_PATH.
-
-    TF 2.21 wants CUDA 12 (.so.12) but those libs share the nvidia/*/lib dirs
-    with CUDA-13 copies and aren't on the default loader path. Adding the dirs
-    explicitly lets TF find the GPU; harmless if the libs aren't installed.
-    """
+    """Env with the pip CUDA-12 lib dirs on LD_LIBRARY_PATH."""
     import glob
     import site
     env = os.environ.copy()
@@ -47,12 +43,8 @@ def _gpu_env():
     return env
 
 
-# ── Pitch extraction backends ────────────────────────────────────
 def _extract_pitch_crepe(filepath):
-    """Run CREPE in an isolated subprocess (see _crepe_worker for why).
-
-    Raises on any failure so the caller can fall back to parselmouth.
-    """
+    """Run CREPE in an isolated subprocess."""
     out_fd, out_path = tempfile.mkstemp(suffix=".npz")
     os.close(out_fd)
     try:
@@ -89,7 +81,7 @@ def _extract_pitch_parselmouth(filepath):
     pitch = snd.to_pitch(time_step=C.CREPE_STEP_MS / 1000.0,
                          pitch_floor=C.VOICED_THR_HZ[0],
                          pitch_ceiling=C.VOICED_THR_HZ[1])
-    freqs = pitch.selected_array["frequency"]          # 0 where unvoiced
+    freqs = pitch.selected_array["frequency"]
     times = pitch.xs()
     confidence = (freqs > 0).astype(float)
     valid = (freqs >= C.VOICED_THR_HZ[0]) & (freqs <= C.VOICED_THR_HZ[1])
@@ -104,44 +96,97 @@ def extract_pitch(filepath, backend=None):
     return _extract_pitch_parselmouth(filepath)
 
 
-# ── Tonic detection ──────────────────────────────────────────────
-def detect_tonic(freqs_hz, n_bins=1200):
-    """Dominant peak of the octave-folded salience histogram -> Sa (Hz)."""
-    voiced = freqs_hz[freqs_hz > 0]
+def _circular_gaussian(hist, sigma_bins):
+    pad = min(len(hist) // 2, int(np.ceil(4 * sigma_bins)))
+    ext = np.concatenate([hist[-pad:], hist, hist[:pad]])
+    return gaussian_filter1d(ext, sigma=sigma_bins)[pad:-pad]
+
+
+def detect_tonic(freqs_hz, confidence=None, n_bins=1200):
+    """Circular, steadiness-weighted, Pa/Ma-validated Sa estimation (Hz)."""
+    voiced_mask = freqs_hz > 0
+    voiced = freqs_hz[voiced_mask]
     if len(voiced) < 50:
         return None
 
-    cents_abs = 1200.0 * np.log2(voiced / 55.0)        # A1 = 55 Hz base
-    cents_folded = cents_abs % 1200.0
+    cents_abs = np.full(len(freqs_hz), np.nan, dtype=float)
+    cents_abs[voiced_mask] = 1200.0 * np.log2(voiced / 55.0)
+    cents_folded = cents_abs[voiced_mask] % 1200.0
 
-    hist, bin_edges = np.histogram(cents_folded, bins=n_bins, range=(0, 1200))
-    hist_smooth = gaussian_filter1d(hist.astype(float), sigma=15)
+    # Steadiness weights: held notes (low frame-to-frame |Δc|) are stronger tonic cues
+    weights = np.ones(len(freqs_hz), dtype=float)
+    if confidence is not None and len(confidence) == len(freqs_hz):
+        weights *= np.clip(confidence, 0.0, 1.0)
+    diffs = np.abs(np.diff(cents_abs, prepend=cents_abs[0]))
+    diffs = np.where(np.isfinite(diffs), diffs, 100.0)
+    steadiness = np.exp(-(diffs / 25.0) ** 2)
+    weights *= (0.3 + 0.7 * steadiness)
+    w_voiced = weights[voiced_mask]
 
-    peak_bin = int(np.argmax(hist_smooth))
-    peak_cents_folded = bin_edges[peak_bin]
+    hist, bin_edges = np.histogram(
+        cents_folded, bins=n_bins, range=(0.0, 1200.0), weights=w_voiced
+    )
+    hist_smooth = _circular_gaussian(hist.astype(float), sigma_bins=18.0)
 
-    tonic_hz = 55.0 * (2 ** (peak_cents_folded / 1200.0))
+    # Circular peak finding (pad so peaks near 0/1200 are caught)
+    pad = 60
+    ext = np.concatenate([hist_smooth[-pad:], hist_smooth, hist_smooth[:pad]])
+    peaks_ext, _ = find_peaks(ext, height=np.max(hist_smooth) * 0.12, distance=50)
+    peaks = np.unique((peaks_ext - pad) % n_bins)
+
+    if len(peaks) == 0:
+        best_bin = int(np.argmax(hist_smooth))
+    else:
+        pa_shift = int(round(701.96 * n_bins / 1200.0))
+        ma_shift = int(round(498.04 * n_bins / 1200.0))
+        oct_centers = cents_abs[voiced_mask]
+        best_bin = peaks[0]
+        best_score = -1.0
+        for p in peaks:
+            own = hist_smooth[p]
+            pa = np.max(hist_smooth[(p + pa_shift + np.arange(-15, 16)) % n_bins])
+            ma = np.max(hist_smooth[(p + ma_shift + np.arange(-15, 16)) % n_bins])
+            # Encourage candidates whose own octave holds substantial vocal mass
+            cand_c = bin_edges[p]
+            cand_hz = 55.0 * (2.0 ** (cand_c / 1200.0))
+            while cand_hz < C.VOICED_THR_HZ[0]:
+                cand_hz *= 2.0
+            while cand_hz > C.VOICED_THR_HZ[1]:
+                cand_hz /= 2.0
+            score = own + 0.55 * pa + 0.20 * ma
+            if score > best_score:
+                best_score = score
+                best_bin = p
+
+    peak_cents_folded = bin_edges[best_bin]
+    # Place tonic in the most populated vocal octave around the median voiced pitch
+    med_hz = float(np.median(voiced))
+    tonic_hz = 55.0 * (2.0 ** (peak_cents_folded / 1200.0))
     while tonic_hz < C.VOICED_THR_HZ[0]:
         tonic_hz *= 2.0
     while tonic_hz > C.VOICED_THR_HZ[1]:
         tonic_hz /= 2.0
+    # Choose octave closest to median / 1.15 (typical Sa sits slightly below vocal median)
+    candidates = [tonic_hz * (2.0 ** k) for k in (-2, -1, 0, 1, 2)]
+    valid_cands = [h for h in candidates if C.VOICED_THR_HZ[0] <= h <= C.VOICED_THR_HZ[1]]
+    if valid_cands:
+        tonic_hz = min(valid_cands, key=lambda h: abs(np.log2(h / (med_hz / 1.15))))
     return round(float(tonic_hz), 3)
 
 
 def normalize_to_tonic(freqs_hz, tonic_hz):
-    """Voiced frames -> cents relative to tonic; unvoiced stay 0."""
-    cents = np.zeros_like(freqs_hz, dtype=float)
+    """Voiced frames -> cents relative to tonic; unvoiced frames are NaN."""
+    cents = np.full_like(freqs_hz, np.nan, dtype=float)
     voiced = freqs_hz > 0
     cents[voiced] = 1200.0 * np.log2(freqs_hz[voiced] / tonic_hz)
     return cents
 
 
-# ── One file, end to end ─────────────────────────────────────────
 def process_file(filepath, backend=None):
     """Returns the per-file pitch dict consumed by the feature layers."""
     times, freqs_hz, confidence = extract_pitch(filepath, backend=backend)
 
-    tonic_hz = detect_tonic(freqs_hz)
+    tonic_hz = detect_tonic(freqs_hz, confidence=confidence)
     if tonic_hz is None or tonic_hz <= 0:
         tonic_hz = C.TONIC_FALLBACK_HZ
 

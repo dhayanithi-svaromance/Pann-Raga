@@ -1,17 +1,16 @@
 """
-Block 5 — Grammar layer features.
+Block 5 — Grammar layer features (v3.0).
 
-Captures *how* a Pann moves between notes. The cents track is quantized to a
-sustained-swara sequence (run-length encoded, short touches dropped), then
-summarized as a note-transition matrix, melodic n-gram fingerprints (sizes
-2-5), and an up/down/same contour.
+Fixes v2.0 bugs:
+  - Uses np.isfinite(c) instead of c == 0 so exact Sa (0.0 cents) is preserved.
+  - Uses circular distance modulo 1200 cents when mapping cents to swara index.
 """
 import numpy as np
 from collections import Counter
 
 from . import config as C
 
-_SWARA_CVALS = np.array(C.SWARA_CVALS)
+_SWARA_CVALS = np.array(C.SWARA_CVALS, dtype=float)
 
 
 def cents_to_swara_sequence(cents_norm):
@@ -25,10 +24,11 @@ def cents_to_swara_sequence(cents_norm):
 
     for i in range(n):
         c = cents_norm[i]
-        if c == 0:
+        if not np.isfinite(c):
             continue
         c_fold = c % 1200.0
-        dists = np.abs(_SWARA_CVALS - c_fold)
+        raw_d = np.abs(_SWARA_CVALS - c_fold)
+        dists = np.minimum(raw_d, 1200.0 - raw_d)
         nearest = int(np.argmin(dists))
         if dists[nearest] <= C.SWARA_TOL:
             raw_swaras[i] = nearest

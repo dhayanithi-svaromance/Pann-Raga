@@ -1,10 +1,10 @@
 """
-Block 6 — Ornament layer features (gamaka / meend).
+Block 6 — Ornament layer features (v3.0).
 
-Carnatic/Pann identity lives heavily in ornamentation. This layer measures
-oscillation (gamaka) rate and depth via a 2-12 Hz bandpass on the pitch track,
-per-swara gamaka intensity, and smooth pitch glides (meend) with their
-ascending/descending size histogram.
+Fixes v2.0 unvoiced-step artifact:
+  - Uses np.isfinite(cents_norm) instead of != 0.
+  - Interpolates short (<=5 frame) NaN gaps and evaluates bandpass oscillation
+    only on fully finite segments so pitch-to-0 transitions never ring the filter.
 """
 import numpy as np
 from scipy.signal import butter, filtfilt
@@ -17,7 +17,7 @@ def bandpass_cents(signal, fs, lo=C.GAMAKA_MIN_HZ, hi=C.GAMAKA_MAX_HZ, order=3):
     nyq = fs / 2.0
     lo_n = lo / nyq
     hi_n = min(hi / nyq, 0.99)
-    if lo_n >= hi_n or lo_n <= 0:
+    if lo_n >= hi_n or lo_n <= 0 or len(signal) < 12:
         return np.zeros_like(signal)
     try:
         b, a = butter(order, [lo_n, hi_n], btype="band")
@@ -26,31 +26,34 @@ def bandpass_cents(signal, fs, lo=C.GAMAKA_MIN_HZ, hi=C.GAMAKA_MAX_HZ, order=3):
         return np.zeros_like(signal)
 
 
-def compute_oscillation_profile(cents_norm):
-    voiced_idx = np.where(cents_norm != 0)[0]
-    if len(voiced_idx) < C.GAMAKA_WIN_FR * 2:
-        return 0.0, 0.0, np.zeros(10)
-
+def _fill_short_gaps(cents_norm, max_gap=5):
     signal = cents_norm.copy().astype(float)
-    # Linearly interpolate short (<=5 frame) voiced gaps.
+    n = len(signal)
     i = 0
-    while i < len(signal):
-        if signal[i] == 0:
+    while i < n:
+        if not np.isfinite(signal[i]):
             j = i + 1
-            while j < len(signal) and signal[j] == 0:
+            while j < n and not np.isfinite(signal[j]):
                 j += 1
-            if j < len(signal) and (j - i) <= 5:
-                signal[i:j] = np.linspace(signal[i - 1] if i > 0 else signal[j],
-                                          signal[j], j - i)
+            if i > 0 and j < n and (j - i) <= max_gap:
+                signal[i:j] = np.linspace(signal[i - 1], signal[j], j - i + 2)[1:-1]
             i = j
         else:
             i += 1
+    return signal
 
+
+def compute_oscillation_profile(cents_norm):
+    if np.sum(np.isfinite(cents_norm)) < C.GAMAKA_WIN_FR * 2:
+        return 0.0, 0.0, np.zeros(10)
+
+    signal = _fill_short_gaps(cents_norm, max_gap=5)
     fs_frames = 1000.0 / C.FRAME_MS
     osc_depths, osc_rates = [], []
-    for start in range(0, len(signal) - C.GAMAKA_WIN_FR, C.GAMAKA_WIN_FR // 2):
+
+    for start in range(0, len(signal) - C.GAMAKA_WIN_FR + 1, C.GAMAKA_WIN_FR // 2):
         win = signal[start:start + C.GAMAKA_WIN_FR]
-        if np.sum(win != 0) < C.GAMAKA_WIN_FR * 0.6:
+        if not np.all(np.isfinite(win)):
             continue
         win_ac = win - np.mean(win)
         bp = bandpass_cents(win_ac, fs_frames)
@@ -72,10 +75,11 @@ def compute_per_swara_gamaka(cents_norm, swara_events):
         if s_idx < 0 or s_idx >= C.N_SWARAS:
             continue
         segment = cents_norm[start:end].astype(float)
+        segment = segment[np.isfinite(segment)]
         if len(segment) < 4:
             continue
         seg_ac = segment - np.mean(segment)
-        if len(seg_ac) >= 6:
+        if len(seg_ac) >= 12:
             bp = bandpass_cents(seg_ac, fs_frames)
             depth = float(np.sqrt(np.mean(bp ** 2)))
         else:
@@ -89,16 +93,16 @@ def compute_per_swara_gamaka(cents_norm, swara_events):
 
 
 def compute_glide_profile(cents_norm):
-    voiced = cents_norm.copy()
+    voiced = cents_norm.copy().astype(float)
     glides_up, glides_dn = [], []
 
     i = 0
     while i < len(voiced) - C.GLIDE_MIN_FR:
-        if voiced[i] == 0:
+        if not np.isfinite(voiced[i]):
             i += 1
             continue
         j = i + 1
-        while (j < len(voiced) and voiced[j] != 0
+        while (j < len(voiced) and np.isfinite(voiced[j])
                and abs(voiced[j] - voiced[j - 1]) < 150):
             j += 1
         segment = voiced[i:j]
@@ -142,9 +146,9 @@ def extract_ornament_features(pitch_dict):
         "osc_rate":         osc_rate,
         "osc_depth":        osc_depth,
         "osc_vec":          osc_vec,
-        "per_swara_gamaka": per_swara_gamaka,   # 12-dim
+        "per_swara_gamaka": per_swara_gamaka,
         "gamaka_active":    gamaka_active,
         "glide_rate":       glide_rate,
         "mean_glide_size":  mean_glide,
-        "glide_hist":       glide_hist,         # 16-dim
+        "glide_hist":       glide_hist,
     }
