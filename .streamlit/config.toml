@@ -1,0 +1,26 @@
+[theme]
+# Dark base so Streamlit's own widgets inherit a deep canvas before CSS loads.
+base = "dark"
+
+# Chettinad gold — drives links, selected widgets, slider/checkbox accents.
+primaryColor = "#e8b94a"
+
+# Deep indigo-black page canvas (matches the CSS .stApp gradient base).
+backgroundColor = "#0a0a1a"
+
+# Temple-indigo for cards, inputs, sidebar surfaces.
+secondaryBackgroundColor = "#1d0f1e"
+
+# Warm ivory body text for readability on the dark ground.
+textColor = "#f3ecdf"
+
+# Catamaran covers Latin + has Tamil glyph fallback; "sans serif" keeps a safe
+# system fallback. (Streamlit's `font` accepts a CSS font stack string.)
+font = "sans serif"
+
+[client]
+# Cleaner presentation surface — hide the deploy/share toolbar affordances.
+toolbarMode = "minimal"
+
+[ui]
+hideTopBar = true

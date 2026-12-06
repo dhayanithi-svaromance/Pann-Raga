@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# generated / heavy — not shared with code
+.pann_cache/
+Pann_Pilot_dataset/
+Pann_Pilot_dataset.zip
+*.zip
+
+# dev scratch
+.wf_research.js
+.gen_assets.py
+.shot.py
+.shot2.py
+.claude/
+.DS_Store
